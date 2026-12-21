@@ -1,0 +1,47 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test ./...
+      - run: shellcheck run.sh
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.38.0
+          use: false
+      - name: Capture the composite step's output
+        run: |
+          cat > "$RUNNER_TEMP/capture.sh" <<'EOF'
+          unset BASH_ENV
+          exec > >(tee "$RUNNER_TEMP/build.log") 2>&1
+          EOF
+      - uses: ./
+        env:
+          BASH_ENV: ${{ runner.temp }}/capture.sh
+        with:
+          context: testdata
+          tag: app:smoke
+      - name: Check the cold Buildx solve and loaded image
+        run: |
+          if grep -Fq 'XBuild cache skipped' "$RUNNER_TEMP/build.log"; then exit 1; fi
+          grep -Fq 'imported=false cached_steps=' "$RUNNER_TEMP/build.log"
+          docker image inspect app:smoke
