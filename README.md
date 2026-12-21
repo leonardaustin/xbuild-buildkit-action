@@ -19,8 +19,9 @@ steps:
 ```
 
 Pin the action by its full 40-character commit SHA, as above; the release notes for each tag give the SHA.
-`@v1` also works but moves with each v1 release. This repository will move to the `xit-dev` organisation;
-GitHub redirects the old name after a transfer, and a full-SHA pin keeps resolving to the same code.
+`@v1` also works but moves with each v1 release. This repository will move to the `xit-dev` organisation.
+GitHub Actions does not follow repository redirects, so after the move change the owner in `uses:` to `xit-dev`
+and keep the same commit SHA.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
