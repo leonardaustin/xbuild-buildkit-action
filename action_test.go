@@ -84,11 +84,16 @@ esac`
 	}
 	for _, step := range []string{"version", "create", "inspect", "go"} {
 		t.Run(step, func(t *testing.T) {
-			if err := os.WriteFile(dir+"/"+step, []byte("#!/bin/bash\nexit 1\n"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = os.Remove(dir + "/" + step) }()
 			cmd := action()
+			if step == "go" {
+				// run.sh prefers the toolcache Go, so break whichever Go it picks.
+				cmd.Env = append(cmd.Env, "GOROOT="+dir+"/missing-goroot")
+			} else {
+				if err := os.WriteFile(dir+"/"+step, []byte("#!/bin/bash\nexit 1\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = os.Remove(dir + "/" + step) }()
+			}
 			out, err := cmd.CombinedOutput()
 			if err != nil || strings.Count(string(out), "plain\n") != 1 {
 				t.Fatalf("expected one plain docker build after %s failure: %v", step, err)
