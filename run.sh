@@ -30,22 +30,41 @@ check_history() {
   history_refs=$(docker buildx history ls --builder "$BUILDER" --format '{{.Ref}}')
   [[ -z $history_refs ]] || { echo 's3cache: history' >&2; exit 1; }
 }
+prepare_helper() {
+  local arch helper entry actual
+  local sum=(sha256sum)
+  case $(uname -m) in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo 'unsupported runner architecture'; return 1 ;;
+  esac
+  helper=s3cache-linux-$arch
+  if [[ ! -f bin/$helper ]] || ! cp "bin/$helper" "$WORK/s3cache" || [[ ! -x $WORK/s3cache ]]; then
+    echo "missing or unavailable $helper"
+    return 1
+  fi
+  if ! entry=$(awk -v name="$helper" '
+    $2 == name || $2 == "*" name { print; count++ }
+    END { exit (count != 1) }
+  ' bin/SHA256SUMS); then
+    echo "expected exactly one SHA256SUMS entry for $helper"
+    return 1
+  fi
+  if ! command -v sha256sum >/dev/null; then sum=(shasum -a 256); fi
+  if ! actual=$("${sum[@]}" < "$WORK/s3cache") ||
+    [[ ! ${actual%% *} =~ ^[0-9a-f]{64}$ || $entry != "${actual%% *}  $helper" ]]; then
+    echo "SHA-256 mismatch or check failed for $helper"
+    return 1
+  fi
+}
 if [[ $# == 0 ]]; then
   umask 077
   WORK=$(mktemp -d "$RUNNER_TEMP/xbuild.XXXXXXXX")
   trap 'rm -r "$WORK"' EXIT
   if [[ $CTX != /* ]]; then CTX=$GITHUB_WORKSPACE/$CTX; fi
-  case $(uname -m) in
-    x86_64) arch=x64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *) arch=unknown ;;
-  esac
-  go=/opt/hostedtoolcache/go/1.26.12/$arch/bin/go
-  if [[ ! -x $go ]]; then go=go; fi
   mode=image
-  if ! GOWORK=off GOFLAGS='' GOCACHEPROG='' GOOS='' GOARCH='' GOENV=off CGO_ENABLED=0 GOTOOLCHAIN=local \
-    "$go" build -o "$WORK/s3cache" ./cmd/s3cache; then
-    echo '::notice::XBuild cache skipped: could not build the Go helper'
+  if ! reason=$(prepare_helper); then
+    echo "::notice::XBuild cache skipped: $reason"
     mode=plain
   fi
   env -i "${docker_env[@]}" WORK="$WORK" KIT="$KIT" \

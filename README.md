@@ -42,9 +42,16 @@ The cache name comes from the workflow, job, image name without tag or digest, a
 Changing a tag, label or build argument such as `XIT_BUILD_SHA` keeps the same cache name.
 BuildKit checks each layer’s inputs to decide whether it can reuse that layer.
 
-The cache path uses Go 1.26.12 and Buildx 0.38.0. If the helper or builder is unavailable, the action uses
-`docker build`. A missing, denied or short-lived grant gives a cold build. A failed cached build retries once
-with a fresh builder and no cache credentials. Allow up to 20 minutes per BuildKit solve.
+The cache path uses Buildx 0.38.0 and a prebuilt helper for Linux amd64 or arm64. Runners don't need Go.
+The action verifies the helper's SHA-256 before running it. If verification fails or the helper or builder
+is unavailable, the action uses `docker build`. A missing, denied or short-lived grant gives a cold build.
+A failed cached build retries once with a fresh builder and no cache credentials. Allow up to 20 minutes
+per BuildKit solve.
 
 In the build log, `imported` reports whether the cache manifest finished importing. A completed import alone
 doesn't prove layer reuse. `cached_steps` counts steps marked cached and `solve_ms` measures elapsed build time in milliseconds.
+
+## Rebuilding the helper
+
+Run `./build-helper.sh` from the repository root to rebuild both binaries and `bin/SHA256SUMS` with Go 1.26.12.
+Pass an output directory (for example, `./build-helper.sh /tmp/helpers`) to leave `bin/` untouched.
