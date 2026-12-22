@@ -14,16 +14,17 @@ jobs:
           cache: false
       - run: go vet ./...
       - run: go test ./...
-      - run: shellcheck run.sh
+      - run: shellcheck run.sh build-helper.sh
+      - name: Verify prebuilt helpers
+        run: |
+          out=$(mktemp -d)
+          ./build-helper.sh "$out"
+          git diff --no-index --exit-code bin "$out"
 
   smoke:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.38.0

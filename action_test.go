@@ -1,6 +1,8 @@
 package action
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -55,20 +57,39 @@ case "$2" in
   rm) test ! -f "$HOME/inspect"; test -f "$HOME/checked" && touch "$HOME/removed";;
   *) exit 1;;
 esac`
-	for name, body := range map[string]string{"uname": "echo test", "sudo": "exit 1", "docker": docker} {
-		if err := os.WriteFile(dir+"/"+name, []byte("#!/bin/bash -e\n"+body), 0700); err != nil {
+	write := func(t *testing.T, name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(name, data, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Keep the selected toolchain when the test replaces HOME.
-	root, err := exec.Command("go", "env", "GOROOT").CombinedOutput()
-	if err != nil {
-		t.Fatalf("go env GOROOT: %v %s", err, root)
+	for name, body := range map[string]string{
+		"uname": "echo ${TEST_ARCH:-x86_64}", "sudo": "exit 1", "docker": docker,
+		"go": "touch \"$HOME/go-called\"; exit 1",
+	} {
+		write(t, dir+"/"+name, []byte("#!/bin/bash -e\n"+body))
 	}
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir+"/run.sh", script)
+	// Use a native fixture so the real helper also runs on macOS.
+	const helper = "s3cache-linux-amd64"
+	if out, err := exec.Command("go", "build", "-o", dir+"/bin/"+helper, "./cmd/s3cache").CombinedOutput(); err != nil {
+		t.Fatalf("building test fixture: %v %s", err, out)
+	}
+	binary, err := os.ReadFile(dir + "/bin/" + helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf("%x  %s\n", sha256.Sum256(binary), helper)
+	write(t, dir+"/bin/SHA256SUMS", []byte(line))
 	action := func() *exec.Cmd {
 		cmd := exec.Command("bash", "run.sh")
+		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
-			"PATH="+dir+":"+strings.TrimSpace(string(root))+"/bin:"+os.Getenv("PATH"), "RUNNER_TEMP="+dir, "HOME="+dir,
+			"PATH="+dir+":"+os.Getenv("PATH"), "RUNNER_TEMP="+dir, "HOME="+dir,
 			"DOCKER_CONFIG="+dir+"/auth", "GITHUB_WORKSPACE=/workspace", "CTX=ctx", "IMAGE_TAG=test:ci", "KIT=test",
 			"DOCKER_HOST=unix:///test.sock", "DOCKER_CONTEXT=test", "DOCKER_TLS_VERIFY=1", "DOCKER_CERT_PATH=/cert path",
 			"GOOS=invalid", "GOARCH=invalid", "GOTOOLCHAIN=invalid",
@@ -82,23 +103,54 @@ esac`
 	if _, stat := os.Stat(dir + "/removed"); err != nil || stat != nil || !strings.Contains(string(out), "imported=false cached_steps=0 solve_ms=") {
 		t.Fatalf("cold action or teardown failed: %v %v", err, stat)
 	}
-	for _, step := range []string{"version", "create", "inspect", "go"} {
+	if _, err := os.Stat(dir + "/go-called"); !os.IsNotExist(err) {
+		t.Fatalf("action invoked go or marker check failed: %v", err)
+	}
+	tampered := []byte("#!/bin/bash\ntouch \"$HOME/executed\"\n")
+	for _, tc := range []struct {
+		name, arch, sums, reason string
+		data                     []byte
+	}{
+		{"tampered", "x86_64", line, "SHA-256 mismatch", tampered},
+		{"missing", "x86_64", line, "missing", nil},
+		{"missing-line", "x86_64", strings.Replace(line, helper, helper+".other", 1), "expected exactly one", binary},
+		{"duplicate-line", "x86_64", line + line, "expected exactly one", binary},
+		{"unknown-arch", "unknown", line, "unsupported", binary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(root+"/bin", 0700); err != nil {
+				t.Fatal(err)
+			}
+			write(t, root+"/run.sh", script)
+			write(t, root+"/bin/SHA256SUMS", []byte(tc.sums))
+			if tc.data != nil {
+				write(t, root+"/bin/"+helper, tc.data)
+			}
+			cmd := action()
+			cmd.Dir = root
+			cmd.Env = append(cmd.Env, "TEST_ARCH="+tc.arch)
+			out, err := cmd.CombinedOutput()
+			if _, stat := os.Stat(dir + "/executed"); !os.IsNotExist(stat) {
+				t.Fatalf("unchecked helper ran or marker check failed: %v", stat)
+			}
+			const notice = "::notice::XBuild cache skipped: "
+			if err != nil || strings.Count(string(out), "plain\n") != 1 ||
+				strings.Count(string(out), notice) != 1 || !strings.Contains(string(out), notice+tc.reason) {
+				t.Fatalf("expected one notice and one plain build: %v\n%s", err, out)
+			}
+		})
+	}
+	for _, step := range []string{"version", "create", "inspect"} {
 		t.Run(step, func(t *testing.T) {
 			cmd := action()
-			if step == "go" {
-				// run.sh prefers the toolcache Go, so break whichever Go it picks.
-				cmd.Env = append(cmd.Env, "GOROOT="+dir+"/missing-goroot")
-			} else {
-				if err := os.WriteFile(dir+"/"+step, []byte("#!/bin/bash\nexit 1\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = os.Remove(dir + "/" + step) }()
-			}
+			write(t, dir+"/"+step, nil)
+			defer func() { _ = os.Remove(dir + "/" + step) }()
 			out, err := cmd.CombinedOutput()
 			if err != nil || strings.Count(string(out), "plain\n") != 1 {
 				t.Fatalf("expected one plain docker build after %s failure: %v", step, err)
 			}
-			if (step == "version" || step == "go") && !strings.Contains(string(out), "::notice::XBuild cache skipped: ") {
+			if step == "version" && !strings.Contains(string(out), "::notice::XBuild cache skipped: ") {
 				t.Error("missing notice")
 			}
 		})
