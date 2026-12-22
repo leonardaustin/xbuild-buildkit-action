@@ -64,7 +64,8 @@ esac`
 		}
 	}
 	for name, body := range map[string]string{
-		"uname": "echo ${TEST_ARCH:-x86_64}", "sudo": "exit 1", "docker": docker,
+		"uname": "if [[ $1 == -s ]]; then echo ${TEST_OS:-Linux}; else echo ${TEST_ARCH:-x86_64}; fi",
+		"sudo":  "exit 1", "docker": docker,
 		"go": "touch \"$HOME/go-called\"; exit 1",
 	} {
 		write(t, dir+"/"+name, []byte("#!/bin/bash -e\n"+body))
@@ -108,14 +109,15 @@ esac`
 	}
 	tampered := []byte("#!/bin/bash\ntouch \"$HOME/executed\"\n")
 	for _, tc := range []struct {
-		name, arch, sums, reason string
-		data                     []byte
+		name, env, sums, reason string
+		data                    []byte
 	}{
-		{"tampered", "x86_64", line, "SHA-256 mismatch", tampered},
-		{"missing", "x86_64", line, "missing", nil},
-		{"missing-line", "x86_64", strings.Replace(line, helper, helper+".other", 1), "expected exactly one", binary},
-		{"duplicate-line", "x86_64", line + line, "expected exactly one", binary},
-		{"unknown-arch", "unknown", line, "unsupported", binary},
+		{"tampered", "TEST_ARCH=x86_64", line, "SHA-256 mismatch", tampered},
+		{"missing", "TEST_ARCH=x86_64", line, "missing", nil},
+		{"missing-line", "TEST_ARCH=x86_64", strings.Replace(line, helper, helper+".other", 1), "expected exactly one", binary},
+		{"duplicate-line", "TEST_ARCH=x86_64", line + line, "expected exactly one", binary},
+		{"unknown-arch", "TEST_ARCH=unknown", line, "unsupported", binary},
+		{"non-linux", "TEST_OS=Darwin", line, "unsupported runner OS", binary},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -129,7 +131,7 @@ esac`
 			}
 			cmd := action()
 			cmd.Dir = root
-			cmd.Env = append(cmd.Env, "TEST_ARCH="+tc.arch)
+			cmd.Env = append(cmd.Env, tc.env)
 			out, err := cmd.CombinedOutput()
 			if _, stat := os.Stat(dir + "/executed"); !os.IsNotExist(stat) {
 				t.Fatalf("unchecked helper ran or marker check failed: %v", stat)

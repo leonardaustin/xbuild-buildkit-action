@@ -33,6 +33,10 @@ check_history() {
 prepare_helper() {
   local arch helper entry actual
   local sum=(sha256sum)
+  if [[ $(uname -s) != Linux ]]; then
+    echo 'unsupported runner OS (requires Linux)'
+    return 1
+  fi
   case $(uname -m) in
     x86_64) arch=amd64 ;;
     aarch64|arm64) arch=arm64 ;;
