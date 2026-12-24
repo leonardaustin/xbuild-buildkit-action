@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,9 @@ func TestImportProgress(t *testing.T) {
 	start := "#1 importing cache manifest from s3\n"
 	if !imported([]byte(start+"#1 DONE 0.1s\n")) || imported([]byte(start+"#2 DONE 0.1s\n#1 ERROR\n")) {
 		t.Fatal("manifest completion must match the import step")
+	}
+	if !imported([]byte(start + "#2 importing cache manifest from s3\n#1 DONE 0.1s\n#2 ERROR\n")) {
+		t.Fatal("either of two manifests can complete the import")
 	}
 }
 
@@ -141,6 +145,9 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 		t.Fatal(err)
 	}
 	const p = "buildkit/org/17/3/"
+	// The cache names that ignore the job, by the job's own name.
+	shared := map[string]string{"8c3ca7650757adc5": "6dcd310dc2575760", "7929ea2918925e13": "fad152f140adee0c",
+		"08bd03438d369020": "39314721b6eddf4d", "04ae5f25c3950e68": "96df4eafcf02e109"}
 
 	for _, fixture := range []struct{ name, image, cacheSuffix string }{
 		{name: "write"},
@@ -194,6 +201,8 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 				g.Bucket, g.Region = "other.example-layers", "yy-test-zone-2"
 			}
 			spec := "type=s3,region=" + g.Region + ",bucket=" + g.Bucket + ",prefix=" + p + ",name=layers-" + cacheSuffix
+			all := spec + ";layers-" + shared[cacheSuffix]
+			sharedSpec := strings.Replace(spec, cacheSuffix, shared[cacheSuffix], 1)
 			want := []string{"buildx", "build", "--builder", "xb", "--load", "--progress=plain", "-t", image,
 				"--platform", "linux/amd64",
 				"--build-arg", buildArg, "--build-arg", "LABEL=two words=ok",
@@ -201,7 +210,7 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 			switch test {
 			case "destination", "write", "write-other-build-args", "write-other-revision", "write-tag-first", "write-tag-second", "write-other-image",
 				"write-registry-port", "write-registry-port-tag", "write-tag-and-digest", "expires-during-build", "leak":
-				want = append(want, "--cache-from", spec, "--cache-to", spec+",mode=max,ignore-error=true")
+				want = append(want, "--cache-from", spec, "--cache-from", sharedSpec, "--cache-to", all+",mode=max,ignore-error=true")
 				if test == "expires-during-build" {
 					now := g.Expiry.Add(-45 * time.Minute)
 					clock = func() time.Time {
@@ -220,7 +229,7 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 				if test == "quota" {
 					g.Reason = "quota"
 				}
-				want = append(want, "--cache-from", spec)
+				want = append(want, "--cache-from", spec, "--cache-from", sharedSpec)
 			case "invalid-bucket":
 				g.Bucket += ",name=other"
 			case "invalid-region":
@@ -283,6 +292,87 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 				t.Fatal("wrong build arguments")
 			}
 		})
+	}
+}
+
+// BuildKit writes every name in --cache-to but reads only the first name in each --cache-from.
+func TestPullRequestReadsMainCache(t *testing.T) {
+	const p = "buildkit/org/17/3/"
+	build := func(t *testing.T, workflow, job, image, platform, write string) (reads, writes []string) {
+		t.Helper()
+		home := t.TempDir()
+		if err := os.WriteFile(home+"/docker", []byte("#!/bin/bash -e\nprintf '%s\\n' \"$@\" > \"$HOME/args\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{
+			"PATH": home + ":/bin:/usr/bin", "HOME": home, "GITHUB_WORKFLOW": workflow, "GITHUB_JOB": job,
+			"IMAGE_TAG": image, "BUILD_PLATFORM": platform, "BUILD_ARGS": "", "BUILD_LABELS": "", "CTX": "/app", "BUILDER": "xb",
+			"GITHUB_REPOSITORY_ID": "17", "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1",
+		} {
+			t.Setenv(k, v)
+		}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S", "sentinel-T",
+				[]string{p}, &write, "", time.Now().Add(25 * time.Minute)})
+		}))
+		defer srv.Close()
+		in := strings.NewReader("XIT_CONTROL_PLANE=" + srv.URL + "\nXIT_SLOT=slot\nXIT_CACHE_TOKEN=sentinel-vend\n")
+		if code := run(in, io.Discard, io.Discard, srv.Client().Transport, time.Now); code != 0 {
+			t.Fatalf("build exited %d", code)
+		}
+		raw, err := os.ReadFile(home + "/args")
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Split(string(raw), "\n")
+		for i, arg := range args {
+			if arg != "--cache-from" && arg != "--cache-to" {
+				continue
+			}
+			for field := range strings.SplitSeq(args[i+1], ",") {
+				names, ok := strings.CutPrefix(field, "name=")
+				if !ok {
+					continue
+				}
+				if arg == "--cache-to" {
+					writes = append(writes, strings.Split(names, ";")...)
+				} else {
+					first, _, _ := strings.Cut(names, ";")
+					reads = append(reads, first)
+				}
+			}
+		}
+		return reads, writes
+	}
+	_, main := build(t, "ci", "release-image", "api:main", "linux/amd64", p)
+	if len(main) == 0 {
+		t.Fatal("main must write its cache")
+	}
+	for _, tc := range []struct {
+		name, workflow, job, image, platform string
+		hit                                  bool
+	}{
+		{"same job", "ci", "release-image", "api:pr", "linux/amd64", true},
+		{"other job", "ci", "verify-pr-image", "api:pr", "linux/amd64", true},
+		{"other image", "ci", "verify-pr-image", "web:pr", "linux/amd64", false},
+		{"other platform", "ci", "verify-pr-image", "api:pr", "linux/arm64", false},
+		{"other workflow", "nightly", "verify-pr-image", "api:pr", "linux/amd64", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, writes := build(t, tc.workflow, tc.job, tc.image, tc.platform, "")
+			if len(reads) == 0 || len(writes) != 0 {
+				t.Fatalf("a read-only grant must read and never write: reads %v, writes %v", reads, writes)
+			}
+			if hit := slices.ContainsFunc(reads, func(name string) bool { return slices.Contains(main, name) }); hit != tc.hit {
+				t.Errorf("reads a cache main wrote = %t, want %t", hit, tc.hit)
+			}
+		})
+	}
+	// A second main job may replace the shared cache, but never the first job's own.
+	_, other := build(t, "ci", "other-image", "api:main", "linux/amd64", p)
+	own, _ := build(t, "ci", "release-image", "api:main", "linux/amd64", "")
+	if !slices.ContainsFunc(own, func(name string) bool { return slices.Contains(main, name) && !slices.Contains(other, name) }) {
+		t.Error("each job must keep a cache no other job writes")
 	}
 }
 

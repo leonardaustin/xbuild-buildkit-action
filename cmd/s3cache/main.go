@@ -97,7 +97,7 @@ func vend(in io.Reader, transport http.RoundTripper) (grant, bool) {
 var step = regexp.MustCompile(`^(#[0-9]+) (.*)$`)
 
 func imported(out []byte) bool {
-	var manifest string
+	manifests := map[string]bool{}
 	for line := range strings.SplitSeq(string(out), "\n") {
 		m := step.FindStringSubmatch(line)
 		if m == nil {
@@ -106,8 +106,8 @@ func imported(out []byte) bool {
 		id, status := m[1], m[2]
 		switch {
 		case strings.HasPrefix(status, "importing cache manifest from "):
-			manifest = id
-		case id == manifest && strings.HasPrefix(status, "DONE "):
+			manifests[id] = true
+		case manifests[id] && strings.HasPrefix(status, "DONE "):
 			return true
 		}
 	}
@@ -153,6 +153,11 @@ func (l *buildLog) flush(end int) {
 		_, _ = l.dst.Write(line)
 	}
 	l.sent = end
+}
+
+func cacheName(parts ...string) string {
+	id := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return fmt.Sprintf("layers-%x", id[:8])
 }
 
 func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now func() time.Time) (int64, string) {
@@ -202,16 +207,20 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 		g = v
 		env = append(env, "AWS_EC2_METADATA_DISABLED=true", "AWS_MAX_ATTEMPTS=1", "AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null")
 		env = append(env, "AWS_ACCESS_KEY_ID="+g.Access, "AWS_SECRET_ACCESS_KEY="+g.Secret, "AWS_SESSION_TOKEN="+g.Token)
-		spec := "type=s3,region=" + g.Region + ",bucket=" + g.Bucket + ",prefix=" + g.Read[0] + ",name=layers"
+		spec := "type=s3,region=" + g.Region + ",bucket=" + g.Bucket + ",prefix=" + g.Read[0] + ",name="
 		image, _, _ := strings.Cut(tag, "@")
 		if colon := strings.LastIndexByte(image, ':'); colon > strings.LastIndexByte(image, '/') {
 			image = image[:colon]
 		}
-		id := sha256.Sum256([]byte(strings.Join([]string{os.Getenv("GITHUB_WORKFLOW"), os.Getenv("GITHUB_JOB"), image, platform}, "\x00")))
-		spec += fmt.Sprintf("-%x", id[:8])
-		args = append(args, "--cache-from", spec)
+		workflow := os.Getenv("GITHUB_WORKFLOW")
+		own := cacheName(workflow, os.Getenv("GITHUB_JOB"), image, platform)
+		// Other jobs read this one, so a pull request can reuse layers from a differently named job on main.
+		// The last trusted job to finish replaces it. Each job's own cache stays intact.
+		shared := cacheName(workflow, image, platform)
+		// BuildKit imports only the first name in a spec but exports to all of them.
+		args = append(args, "--cache-from", spec+own, "--cache-from", spec+shared)
 		if *g.Write != "" {
-			args = append(args, "--cache-to", spec+",mode=max,ignore-error=true")
+			args = append(args, "--cache-to", spec+own+";"+shared+",mode=max,ignore-error=true")
 		}
 		// Recheck immediately before launch in case the clock advanced.
 		if g.Expiry.Sub(now()) < minLifetime {
