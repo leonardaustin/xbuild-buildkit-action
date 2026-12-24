@@ -51,8 +51,8 @@ is unavailable, the action uses `docker build`. A missing, denied or short-lived
 A failed cached build retries once with a fresh builder and no cache credentials. Allow up to 20 minutes
 per BuildKit solve.
 
-In the build log, `imported` reports whether a cache manifest finished importing. A completed import alone
-doesn't prove layer reuse. `cached_steps` counts steps marked cached and `solve_ms` measures elapsed build time in milliseconds.
+In the build log, `imported` reports whether a cache manifest finished importing. An empty cache
+also counts, so a completed import doesn't prove layer reuse. `cached_steps` counts steps marked cached and `solve_ms` measures elapsed build time in milliseconds.
 
 ## Rebuilding the helper
 
