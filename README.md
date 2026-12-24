@@ -38,8 +38,11 @@ layers. **Keep secrets out of the build context, build arguments and image layer
 repositories with caching disabled build cold. Exports are best effort and pause at 5 GiB per repository or
 10 GiB per tenant. Cache objects expire after seven days without refresh.
 
-The cache name comes from the workflow, job, image name without tag or digest, and platform.
-Changing a tag, label or build argument such as `XIT_BUILD_SHA` keeps the same cache name.
+Each build uses two caches. One is named from the workflow, job, image name without tag or digest, and platform.
+The other leaves out the job, so a pull request can reuse layers that a differently named job wrote on the default branch.
+If several jobs in a workflow build the same image name and platform, the last one to finish replaces the shared cache.
+Give different images different names to keep their shared caches apart; the default `tag` is the same for every job.
+Changing a tag, label or build argument such as `XIT_BUILD_SHA` keeps the same cache names.
 BuildKit checks each layer’s inputs to decide whether it can reuse that layer.
 
 The cache path uses Buildx 0.38.0 and a prebuilt helper for Linux amd64 or arm64. Runners don't need Go.
@@ -48,7 +51,7 @@ is unavailable, the action uses `docker build`. A missing, denied or short-lived
 A failed cached build retries once with a fresh builder and no cache credentials. Allow up to 20 minutes
 per BuildKit solve.
 
-In the build log, `imported` reports whether the cache manifest finished importing. A completed import alone
+In the build log, `imported` reports whether a cache manifest finished importing. A completed import alone
 doesn't prove layer reuse. `cached_steps` counts steps marked cached and `solve_ms` measures elapsed build time in milliseconds.
 
 ## Rebuilding the helper
