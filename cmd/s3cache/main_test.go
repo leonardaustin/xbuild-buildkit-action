@@ -196,7 +196,7 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 			t.Setenv("BUILD_LABELS", label)
 			clock := time.Now
 			write := p
-			g := grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S", "sentinel-T", []string{p}, &write, "", time.Now().Add(25 * time.Minute)}
+			g := grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S", "sentinel-T", []string{p}, &write, "", time.Now().Add(25 * time.Minute), 0, 0}
 			if test == "destination" {
 				g.Bucket, g.Region = "other.example-layers", "yy-test-zone-2"
 			}
@@ -284,7 +284,10 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 				}
 				return
 			}
-			if code != 0 || !strings.Contains(output.String(), "imported=false cached_steps=1 solve_ms=") {
+			if strings.HasPrefix(test, "write") && strings.Contains(output.String(), "::") {
+				t.Fatal("unexpected annotation on a writable grant")
+			}
+			if code != 0 || !strings.Contains(output.String(), "manifest_import_completed=false cached_steps=1 solve_ms=") {
 				t.Fatal("unexpected build status or telemetry")
 			}
 			args, err := os.ReadFile(home + "/args")
@@ -313,7 +316,7 @@ func TestPullRequestReadsMainCache(t *testing.T) {
 		}
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S", "sentinel-T",
-				[]string{p}, &write, "", time.Now().Add(25 * time.Minute)})
+				[]string{p}, &write, "", time.Now().Add(25 * time.Minute), 0, 0})
 		}))
 		defer srv.Close()
 		in := strings.NewReader("XIT_CONTROL_PLANE=" + srv.URL + "\nXIT_SLOT=slot\nXIT_CACHE_TOKEN=sentinel-vend\n")
@@ -381,7 +384,7 @@ func TestBuildFallback(t *testing.T) {
 	if os.Getenv("S3CACHE_TEST_BINARY") != "" {
 		p := "buildkit/org/17/3/"
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S+", "sentinel-T", []string{p}, &p, "", time.Now().Add(25 * time.Minute)})
+			_ = json.NewEncoder(w).Encode(grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S+", "sentinel-T", []string{p}, &p, "", time.Now().Add(25 * time.Minute), 0, 0})
 		}))
 		in := io.MultiReader(strings.NewReader("XIT_CONTROL_PLANE="+srv.URL+"\n"), os.Stdin)
 		code := run(in, os.Stdout, os.Stderr, srv.Client().Transport, time.Now)
@@ -476,6 +479,97 @@ esac`
 				if _, err := os.Stat(dir + "/" + name); err != nil {
 					t.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func TestCommandEscape(t *testing.T) {
+	if got := escapeCommand.Replace("50%\r\n::error::%0A"); got != "50%25%0D%0A::error::%250A" {
+		t.Fatal("unsafe command escaping")
+	}
+}
+
+func TestSaveRefusal(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("IMAGE_TAG", "test:ci")
+	t.Setenv("GITHUB_REPOSITORY_ID", "17")
+	t.Setenv("GITHUB_RUN_ID", "42")
+	t.Setenv("GITHUB_RUN_ATTEMPT", "1")
+	const docker = `#!/bin/bash
+[[ "$*" != *--cache-to* ]] || exit 1
+if [[ "$HOME" = */cold ]]; then
+  [[ "$*" != *--cache-from* && -z "$AWS_ACCESS_KEY_ID" ]] || exit 1
+else
+  [[ "$*" = *--cache-from* ]] || exit 1
+fi
+echo '#1 importing cache manifest from s3'
+echo '#1 DONE 0.1s'
+`
+	if err := os.WriteFile(dir+"/docker", []byte(docker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status              int
+		reason, level, want string
+	}{
+		{200, "repo_limit", "warning", "repository"},
+		{200, "workspace_limit", "warning", "workspace"},
+		{200, "branch", "notice", "default branch"},
+		{200, "settings", "warning", "settings"},
+		{403, "settings", "warning", "settings"},
+		{403, "fork", "notice", "fork"},
+		{503, "check_failed", "warning", "try again"},
+		{200, "check_failed", "warning", "try again"},
+		{200, "quota", "warning", "full"},
+		{200, "", "notice", "read-only"},
+		{403, "", "notice", "unavailable"},
+		{200, "sentinel%0A\r\n::error::injected", "warning", "try again"},
+		{200, "scan_config", "warning", "try again"},
+		{200, "scan_client", "warning", "try again"},
+		{200, "incomplete_page", "warning", "try again"},
+		{200, "pagination", "warning", "try again"},
+		{200, "invalid_object", "warning", "try again"},
+		{200, "timeout", "warning", "try again"},
+		{200, "page_limit", "warning", "try again"},
+	} {
+		t.Run(http.StatusText(tc.status)+"/"+tc.reason, func(t *testing.T) {
+			t.Setenv("HOME", dir)
+			if tc.status != http.StatusOK {
+				t.Setenv("HOME", dir+"/cold")
+			}
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				if tc.status == 403 && tc.reason == "" {
+					return
+				}
+				fields := map[string]any{"bucket": bucket, "region": region, "job_key": strings.Repeat("a", 64),
+					"access_key_id": "sentinel-A", "secret_access_key": "sentinel-S", "session_token": "sentinel-T",
+					"read_prefixes": []string{"buildkit/org/17/3/"}, "write_prefix": "", "expiration": time.Now().Add(time.Hour)}
+				if tc.reason != "" {
+					fields["read_only_reason"] = tc.reason
+				}
+				if tc.reason == "repo_limit" || tc.reason == "workspace_limit" {
+					fields["used_bytes_at_least"], fields["limit_bytes"] = 51<<30, 50<<30
+				}
+				_ = json.NewEncoder(w).Encode(fields)
+			}))
+			defer srv.Close()
+			input := "XIT_CONTROL_PLANE=" + srv.URL + "\nXIT_SLOT=slot\nXIT_CACHE_TOKEN=sentinel-vend\n"
+			var out bytes.Buffer
+			if run(strings.NewReader(input), &out, &out, srv.Client().Transport, time.Now) != 0 {
+				t.Fatal("build failed")
+			}
+			log := out.String()
+			if strings.Count(log, "::") != 2 || !strings.HasPrefix(log, "::"+tc.level+"::") || !strings.Contains(strings.ToLower(log), tc.want) || strings.Contains(log, "sentinel") {
+				t.Errorf("expected a single safe %s about %s", tc.level, tc.want)
+			}
+			if (tc.reason == "workspace_limit" || tc.reason == "repo_limit") && (!strings.Contains(log, "at least 51 GiB") || !strings.Contains(log, "limit 50 GiB")) {
+				t.Error("missing minimum usage and limit")
+			}
+			if !strings.Contains(log, "manifest_import_completed=true cached_steps=0") || strings.Contains(log, "imported=true") {
+				t.Error("expected import completion and zero cached steps")
 			}
 		})
 	}
