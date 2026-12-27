@@ -39,6 +39,44 @@ type grant struct {
 	Write  *string   `json:"write_prefix"`
 	Reason string    `json:"read_only_reason"`
 	Expiry time.Time `json:"expiration"`
+	Used   int64     `json:"used_bytes_at_least"`
+	Limit  int64     `json:"limit_bytes"`
+}
+
+var escapeCommand = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
+
+func cacheSize(n int64) string {
+	if n%(1<<30) == 0 {
+		return fmt.Sprintf("%d GiB", n>>30)
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
+
+func (g grant) reportRefusal(out io.Writer) {
+	level := "warning"
+	message := "the cache is unavailable. Try again on the default branch."
+	switch g.Reason {
+	case "repo_limit", "workspace_limit", "quota":
+		owner := map[string]string{"repo_limit": "repository's", "workspace_limit": "workspace's", "quota": "repository or workspace"}[g.Reason]
+		message = "the " + owner + " cache is full"
+		if g.Limit > 0 && g.Used >= g.Limit {
+			message += fmt.Sprintf(" (at least %s used, limit %s)", cacheSize(g.Used), cacheSize(g.Limit))
+		}
+		message += ". Saving resumes when older layers expire and space is available."
+	case "branch":
+		level, message = "notice", "this run can only read the cache. Run on the default branch to save layers."
+	case "fork":
+		level, message = "notice", "forks have no cache access. Run on the original repository's default branch to save layers."
+	case "settings":
+		message = "cache settings prevent saving. Check the XBuild cache settings for this repository and workflow."
+	case "check_failed", "scan_config", "scan_client", "incomplete_page", "pagination", "invalid_object", "timeout", "page_limit":
+		message = "XBuild couldn't finish the cache checks. Try again later."
+	case "":
+		level, message = "notice", "the cache is read-only. Check the branch and cache settings."
+	case "denied":
+		level, message = "notice", "cache access is unavailable for this run. Check the branch and cache settings."
+	}
+	_, _ = fmt.Fprintf(out, "::%s::XBuild didn't save this build's Docker layers: %s The build continues, but later builds may be slower.\n", level, escapeCommand.Replace(message))
 }
 
 func vend(in io.Reader, transport http.RoundTripper) (grant, bool) {
@@ -79,6 +117,19 @@ func vend(in io.Reader, transport http.RoundTripper) (grant, bool) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err = io.ReadAll(io.LimitReader(resp.Body, 32769))
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable {
+		// Older servers return an empty 403 for forks and disabled caches.
+		var denial struct {
+			Reason string `json:"read_only_reason"`
+		}
+		if err != nil || len(raw) > 32768 || json.Unmarshal(raw, &denial) != nil || denial.Reason == "" {
+			denial.Reason = "check_failed"
+			if resp.StatusCode == http.StatusForbidden {
+				denial.Reason = "denied"
+			}
+		}
+		return grant{Reason: denial.Reason}, false
+	}
 	var g grant
 	if err != nil || resp.StatusCode != http.StatusOK || len(raw) > 32768 || json.Unmarshal(raw, &g) != nil ||
 		!bucketName.MatchString(g.Bucket) || reservedBucket.MatchString(g.Bucket) || !regionName.MatchString(g.Region) ||
@@ -203,7 +254,9 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 	var g grant
 	const minLifetime = 22 * time.Minute
 	plainArgs, plainEnv := args, env
-	if v, ok := vend(in, transport); ok && v.Expiry.Sub(now()) >= minLifetime {
+	if v, ok := vend(in, transport); !ok && v.Reason != "" {
+		v.reportRefusal(stdout)
+	} else if ok && v.Expiry.Sub(now()) >= minLifetime {
 		g = v
 		env = append(env, "AWS_EC2_METADATA_DISABLED=true", "AWS_MAX_ATTEMPTS=1", "AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null")
 		env = append(env, "AWS_ACCESS_KEY_ID="+g.Access, "AWS_SECRET_ACCESS_KEY="+g.Secret, "AWS_SESSION_TOKEN="+g.Token)
@@ -225,6 +278,8 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 		// Recheck immediately before launch in case the clock advanced.
 		if g.Expiry.Sub(now()) < minLifetime {
 			args, env, g = plainArgs, plainEnv, grant{}
+		} else if *g.Write == "" {
+			g.reportRefusal(stdout)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
@@ -248,7 +303,7 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 		return 0, "solve"
 	}
 	hits := regexp.MustCompile(`(?m)^#[0-9]+ CACHED$`).FindAllIndex(out, -1)
-	_, _ = fmt.Fprintf(stdout, "imported=%t cached_steps=%d solve_ms=", imported(out), len(hits))
+	_, _ = fmt.Fprintf(stdout, "manifest_import_completed=%t cached_steps=%d solve_ms=", imported(out), len(hits))
 	return elapsed, ""
 }
 

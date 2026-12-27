@@ -35,8 +35,10 @@ and keep the same commit SHA.
 
 Trusted default-branch runs read and write layers. Same-repository branches and pull requests can read intermediate
 layers. **Keep secrets out of the build context, build arguments and image layers.** Forks, excluded workflows and
-repositories with caching disabled build cold. Exports are best effort and pause at 5 GiB per repository or
-10 GiB per tenant. Cache objects expire after seven days without refresh.
+repositories with caching disabled build cold. By default, saves pause at 25 GiB per repository or
+50 GiB per workspace. Cache objects expire after seven days without refresh. Saving resumes when usage
+falls below both limits. Look for a warning in the job log if saving was refused, or a notice for a
+branch, pull request or fork.
 
 Each build uses two caches. One is named from the workflow, job, image name without tag or digest, and platform.
 The other leaves out the job, so a pull request can reuse layers that a differently named job wrote on the default branch.
@@ -51,8 +53,8 @@ is unavailable, the action uses `docker build`. A missing, denied or short-lived
 A failed cached build retries once with a fresh builder and no cache credentials. Allow up to 20 minutes
 per BuildKit solve.
 
-In the build log, `imported` reports whether a cache manifest finished importing. An empty cache
-also counts, so a completed import doesn't prove layer reuse. `cached_steps` counts steps marked cached and `solve_ms` measures elapsed build time in milliseconds.
+In the build log, `cached_steps` counts steps that BuildKit marked cached. Even an empty cache can report
+`manifest_import_completed=true`. The `solve_ms` value measures elapsed build time in milliseconds.
 
 ## Rebuilding the helper
 
