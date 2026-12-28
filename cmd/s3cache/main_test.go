@@ -323,7 +323,7 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 			if strings.HasPrefix(test, "write") && strings.Contains(output.String(), "::") {
 				t.Fatal("unexpected annotation on a writable grant")
 			}
-			if code != 0 || !strings.Contains(output.String(), "manifest_import_completed=false cached_steps=1 solve_ms=") {
+			if code != 0 || !strings.Contains(output.String(), "imported=false cached_steps=1 solve_ms=") || !strings.Contains(output.String(), " manifest_import_completed=false") {
 				t.Fatal("unexpected build status or telemetry")
 			}
 			args, err := os.ReadFile(home + "/args")
@@ -539,6 +539,15 @@ func TestCommandEscape(t *testing.T) {
 	}
 }
 
+func TestWorkspaceUsageIgnored(t *testing.T) {
+	// An older server can send a workspace total with the limit.
+	var out bytes.Buffer
+	grant{Reason: "workspace_limit", Used: 51 << 30, Limit: 50 << 30}.reportRefusal(&out, false)
+	if out.String() != "::warning::XBuild didn't save this build's Docker layers. The workspace's cache is full (limit 50 GiB).\n" {
+		t.Error("workspace message must include only the limit")
+	}
+}
+
 func TestSaveRefusal(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
@@ -565,12 +574,13 @@ echo '#1 DONE 0.1s'
 	}{
 		{200, "repo_limit", "warning", "repository"},
 		{200, "workspace_limit", "warning", "workspace"},
+		{200, "non_ancestor", "notice", "commit"},
 		{200, "branch", "notice", "default branch"},
-		{200, "settings", "notice", "settings"},
-		{403, "settings", "notice", "settings"},
+		{200, "settings", "notice", "settings prevent saving"},
+		{403, "settings", "notice", "cache access is disabled for this repository or workflow"},
 		{200, "event", "notice", "event"},
-		{403, "installation", "notice", "installation"},
-		{200, "installation", "notice", "installation"},
+		{403, "installation", "notice", "caching is disabled for this installation"},
+		{200, "installation", "notice", "cache saving is disabled for this installation"},
 		{403, "fork", "notice", "fork"},
 		{503, "check_failed", "warning", "try again"},
 		{200, "check_failed", "warning", "try again"},
@@ -578,7 +588,7 @@ echo '#1 DONE 0.1s'
 		{200, "", "notice", "read-only"},
 		{403, "", "notice", "unavailable"},
 		{200, "sentinel%0A\r\n::error::injected", "notice", "didn't save"},
-		{403, "sentinel%0A\r\n::error::injected", "notice", "didn't save"},
+		{403, "sentinel%0A\r\n::error::injected", "notice", "won't read"},
 		{200, "scan_config", "warning", "try again"},
 		{200, "scan_client", "warning", "try again"},
 		{200, "incomplete_page", "warning", "try again"},
@@ -603,11 +613,11 @@ echo '#1 DONE 0.1s'
 				if tc.reason != "" {
 					fields["read_only_reason"] = tc.reason
 				}
-				if tc.reason == "repo_limit" || tc.reason == "workspace_limit" {
-					fields["used_bytes_at_least"], fields["limit_bytes"] = (51<<30)+(3<<27), 50<<30
-					if tc.reason == "repo_limit" {
-						fields["used_bytes_at_least"], fields["limit_bytes"] = 25<<30, 25<<30
-					}
+				switch tc.reason {
+				case "repo_limit":
+					fields["used_bytes_at_least"], fields["limit_bytes"] = (25<<30)+(3<<27), 25<<30
+				case "workspace_limit":
+					fields["limit_bytes"] = 50 << 30
 				}
 				_ = json.NewEncoder(w).Encode(fields)
 			}))
@@ -621,14 +631,23 @@ echo '#1 DONE 0.1s'
 			if strings.Count(log, "::") != 2 || !strings.Contains(log, "::"+tc.level+"::") || !strings.Contains(strings.ToLower(log), tc.want) || strings.Contains(log, "sentinel") {
 				t.Errorf("expected a single safe %s about %s", tc.level, tc.want)
 			}
-			if strings.HasPrefix(tc.reason, "sentinel") && !strings.Contains(log, "::notice::XBuild didn't save this build's Docker layers.\n") {
+			prefix := "XBuild didn't save this build's Docker layers."
+			if tc.status != http.StatusOK {
+				prefix = "This build won't read or save Docker layers."
+			}
+			if !strings.Contains(log, "::"+tc.level+"::"+prefix) {
+				t.Error("wrong cache access description")
+			}
+			if strings.HasPrefix(tc.reason, "sentinel") && !strings.Contains(log, "::notice::"+prefix+"\n") {
 				t.Error("unexpected advice or server text in the notice")
 			}
-			if tc.reason == "workspace_limit" && !strings.Contains(log, "at least 51.3 GiB used, limit 50 GiB") ||
-				tc.reason == "repo_limit" && !strings.Contains(log, "at least 25.0 GiB used, limit 25 GiB") {
-				t.Error("missing minimum usage and limit")
+			if tc.reason == "workspace_limit" && !strings.Contains(log, prefix+" The workspace's cache is full (limit 50 GiB).\n") {
+				t.Error("workspace message must include only the limit")
 			}
-			if !strings.Contains(log, "manifest_import_completed=true cached_steps=0") || strings.Contains(log, "imported=true") {
+			if tc.reason == "repo_limit" && !strings.Contains(log, "at least 25.3 GiB used, limit 25 GiB") {
+				t.Error("missing repository usage and limit")
+			}
+			if !strings.Contains(log, "imported=true cached_steps=0 solve_ms=") || !strings.Contains(log, " manifest_import_completed=true") {
 				t.Error("expected import completion and zero cached steps")
 			}
 		})

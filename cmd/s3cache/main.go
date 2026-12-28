@@ -50,27 +50,43 @@ func cacheSize(n int64) string {
 	return fmt.Sprintf("%d.%d", n/gib, (n%gib)*10/gib)
 }
 
-func (g grant) reportRefusal(out io.Writer) {
+func (g grant) reportRefusal(out io.Writer, cold bool) {
+	prefix := "XBuild didn't save this build's Docker layers."
+	if cold {
+		prefix = "This build won't read or save Docker layers."
+	}
 	level, message := "notice", ""
 	switch g.Reason {
 	case "repo_limit", "workspace_limit", "quota":
 		level = "warning"
 		owner := map[string]string{"repo_limit": "repository's", "workspace_limit": "workspace's", "quota": "repository or workspace"}[g.Reason]
 		message = "The " + owner + " cache is full"
-		if g.Limit > 0 && g.Used >= g.Limit {
+		if g.Reason == "workspace_limit" && g.Limit > 0 {
+			message += fmt.Sprintf(" (limit %s GiB).", strings.TrimSuffix(cacheSize(g.Limit), ".0"))
+			break
+		}
+		if g.Reason == "repo_limit" && g.Limit > 0 && g.Used >= g.Limit {
 			message += fmt.Sprintf(" (at least %s GiB used, limit %s GiB)", cacheSize(g.Used), strings.TrimSuffix(cacheSize(g.Limit), ".0"))
 		}
 		message += ". Saving resumes when space is available."
 	case "branch":
 		message = "This branch or pull request can only read the cache. Push to the default branch to save layers."
+	case "non_ancestor":
+		message = "This commit isn't in the default branch's history."
 	case "event":
 		message = "This workflow event can only read the cache."
 	case "fork":
 		message = "Forks have no cache access."
 	case "settings":
 		message = "Repository or workflow settings prevent saving."
+		if cold {
+			message = "Cache access is disabled for this repository or workflow."
+		}
 	case "installation":
 		message = "Cache saving is disabled for this installation."
+		if cold {
+			message = "Caching is disabled for this installation."
+		}
 	case "check_failed", "scan_config", "scan_client", "incomplete_page", "pagination", "invalid_object", "timeout", "page_limit":
 		level, message = "warning", "XBuild couldn't finish the cache checks. Try again later."
 	case "":
@@ -81,7 +97,7 @@ func (g grant) reportRefusal(out io.Writer) {
 	if message != "" {
 		message = " " + message
 	}
-	_, _ = fmt.Fprintf(out, "::%s::XBuild didn't save this build's Docker layers.%s\n", level, escapeCommand.Replace(message))
+	_, _ = fmt.Fprintf(out, "::%s::%s\n", level, escapeCommand.Replace(prefix+message))
 }
 
 type vendStatus int
@@ -228,7 +244,7 @@ func cacheName(parts ...string) string {
 	return fmt.Sprintf("layers-%x", id[:8])
 }
 
-func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now func() time.Time) (int64, string) {
+func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now func() time.Time) string {
 	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
 	args := []string{"buildx", "build", "--builder", os.Getenv("BUILDER"), "--load", "--progress=plain"}
 	for _, key := range []string{"DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"} {
@@ -238,12 +254,12 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 	}
 	tag := os.Getenv("IMAGE_TAG")
 	if tag == "" || strings.HasPrefix(tag, "-") {
-		return 0, "invalid tag"
+		return "invalid tag"
 	}
 	args = append(args, "-t", tag)
 	platform, buildArgs := os.Getenv("BUILD_PLATFORM"), os.Getenv("BUILD_ARGS")
 	if strings.HasPrefix(platform, "-") {
-		return 0, "invalid platform"
+		return "invalid platform"
 	}
 	if platform != "" {
 		args = append(args, "--platform", platform)
@@ -253,7 +269,7 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 			line = strings.TrimSuffix(line, "\r")
 			key, _, ok := strings.Cut(line, "=")
 			if !ok || !buildArgKey.MatchString(key) {
-				return 0, fmt.Sprintf("build-args line %d must be KEY=VALUE with a valid environment variable name", i+1)
+				return fmt.Sprintf("build-args line %d must be KEY=VALUE with a valid environment variable name", i+1)
 			}
 			args = append(args, "--build-arg", line)
 		}
@@ -263,7 +279,7 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 			line = strings.TrimSuffix(line, "\r")
 			key, _, ok := strings.Cut(line, "=")
 			if !ok || !labelKey.MatchString(key) {
-				return 0, fmt.Sprintf("labels line %d must be KEY=VALUE with a valid label key", i+1)
+				return fmt.Sprintf("labels line %d must be KEY=VALUE with a valid label key", i+1)
 			}
 			args = append(args, "--label", line)
 		}
@@ -277,7 +293,7 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 	case status == grantFailed || (status == grantReady && v.Expiry.Sub(now()) < minLifetime):
 		_, _ = fmt.Fprintln(stdout, coldWarning)
 	case status == grantDenied:
-		v.reportRefusal(stdout)
+		v.reportRefusal(stdout, true)
 	case status == grantReady:
 		g = v
 		env = append(env, "AWS_EC2_METADATA_DISABLED=true", "AWS_MAX_ATTEMPTS=1", "AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null")
@@ -315,34 +331,34 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 	out := log.buf.Bytes()
 	elapsed := time.Since(start).Milliseconds()
 	if g.leaked(out) {
-		return 0, "leak"
+		return "leak"
 	}
 	if err != nil && len(g.Read) != 0 {
 		_, _ = fmt.Fprintln(stdout, "\n::warning::The cached build failed. The retry won't read or save Docker layers.")
-		return 0, "cache_fallback"
+		return "cache_fallback"
 	}
 	if err != nil {
-		return 0, "solve"
+		return "solve"
 	}
 	if g.Write != nil && *g.Write == "" {
 		_, _ = fmt.Fprintln(stdout)
-		g.reportRefusal(stdout)
+		g.reportRefusal(stdout, false)
 	}
 	hits := regexp.MustCompile(`(?m)^#[0-9]+ CACHED$`).FindAllIndex(out, -1)
-	_, _ = fmt.Fprintf(stdout, "manifest_import_completed=%t cached_steps=%d solve_ms=", imported(out), len(hits))
-	return elapsed, ""
+	complete := imported(out)
+	if _, err := fmt.Fprintf(stdout, "imported=%t cached_steps=%d solve_ms=%d manifest_import_completed=%t\n", complete, len(hits), elapsed, complete); err != nil {
+		return "write build summary"
+	}
+	return ""
 }
 
 func run(in io.Reader, stdout, stderr io.Writer, transport http.RoundTripper, now func() time.Time) int {
-	ms, reason := execute(in, stdout, transport, now)
+	reason := execute(in, stdout, transport, now)
 	if reason != "" {
 		_, _ = fmt.Fprintln(stderr, "s3cache:", reason)
 		if reason == "cache_fallback" {
 			return 75 // run.sh owns builder teardown and the single cold retry.
 		}
-		return 1
-	}
-	if _, err := fmt.Fprintln(stdout, ms); err != nil {
 		return 1
 	}
 	return 0
