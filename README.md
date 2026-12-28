@@ -37,8 +37,8 @@ Trusted default-branch runs read and write layers. Same-repository branches and 
 layers. **Keep secrets out of the build context, build arguments and image layers.** Forks, excluded workflows and
 repositories with caching disabled build cold. By default, saves pause at 25 GiB per repository or
 50 GiB per workspace. Cache objects expire after seven days without refresh. Saving resumes when usage
-falls below both limits. Look for a warning in the job log if saving was refused, or a notice for a
-branch, pull request or fork.
+falls below both limits. The job log warns when the cache is full, a check fails or a cached build
+needs a cold retry. Notices explain restrictions from settings, branches, forks and workflow events.
 
 Each build uses two caches. One is named from the workflow, job, image name without tag or digest, and platform.
 The other leaves out the job, so a pull request can reuse layers that a differently named job wrote on the default branch.

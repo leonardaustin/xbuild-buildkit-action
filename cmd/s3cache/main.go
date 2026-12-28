@@ -46,53 +46,63 @@ type grant struct {
 var escapeCommand = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
 
 func cacheSize(n int64) string {
-	if n%(1<<30) == 0 {
-		return fmt.Sprintf("%d GiB", n>>30)
-	}
-	return fmt.Sprintf("%d bytes", n)
+	const gib = 1 << 30
+	return fmt.Sprintf("%d.%d", n/gib, (n%gib)*10/gib)
 }
 
 func (g grant) reportRefusal(out io.Writer) {
-	level := "warning"
-	message := "the cache is unavailable. Try again on the default branch."
+	level, message := "notice", ""
 	switch g.Reason {
 	case "repo_limit", "workspace_limit", "quota":
+		level = "warning"
 		owner := map[string]string{"repo_limit": "repository's", "workspace_limit": "workspace's", "quota": "repository or workspace"}[g.Reason]
-		message = "the " + owner + " cache is full"
+		message = "The " + owner + " cache is full"
 		if g.Limit > 0 && g.Used >= g.Limit {
-			message += fmt.Sprintf(" (at least %s used, limit %s)", cacheSize(g.Used), cacheSize(g.Limit))
+			message += fmt.Sprintf(" (at least %s GiB used, limit %s GiB)", cacheSize(g.Used), strings.TrimSuffix(cacheSize(g.Limit), ".0"))
 		}
-		message += ". Saving resumes when older layers expire and space is available."
+		message += ". Saving resumes when space is available."
 	case "branch":
-		level, message = "notice", "this run can only read the cache. Run on the default branch to save layers."
+		message = "This branch or pull request can only read the cache. Push to the default branch to save layers."
+	case "event":
+		message = "This workflow event can only read the cache."
 	case "fork":
-		level, message = "notice", "forks have no cache access. Run on the original repository's default branch to save layers."
+		message = "Forks have no cache access."
 	case "settings":
-		message = "cache settings prevent saving. Check the XBuild cache settings for this repository and workflow."
+		message = "Repository or workflow settings prevent saving."
+	case "installation":
+		message = "Cache saving is disabled for this installation."
 	case "check_failed", "scan_config", "scan_client", "incomplete_page", "pagination", "invalid_object", "timeout", "page_limit":
-		message = "XBuild couldn't finish the cache checks. Try again later."
+		level, message = "warning", "XBuild couldn't finish the cache checks. Try again later."
 	case "":
-		level, message = "notice", "the cache is read-only. Check the branch and cache settings."
+		message = "The cache is read-only."
 	case "denied":
-		level, message = "notice", "cache access is unavailable for this run. Check the branch and cache settings."
+		message = "Cache access is unavailable for this run."
 	}
-	_, _ = fmt.Fprintf(out, "::%s::XBuild didn't save this build's Docker layers: %s The build continues, but later builds may be slower.\n", level, escapeCommand.Replace(message))
+	if message != "" {
+		message = " " + message
+	}
+	_, _ = fmt.Fprintf(out, "::%s::XBuild didn't save this build's Docker layers.%s\n", level, escapeCommand.Replace(message))
 }
 
-func vend(in io.Reader, transport http.RoundTripper) (grant, bool) {
-	run, attempt := os.Getenv("GITHUB_RUN_ID"), os.Getenv("GITHUB_RUN_ATTEMPT")
-	if !number.MatchString(run) || !number.MatchString(attempt) {
-		return grant{}, false
-	}
+type vendStatus int
+
+const (
+	noGrantFile vendStatus = iota
+	grantFailed
+	grantDenied
+	grantReady
+)
+
+func vend(in io.Reader, transport http.RoundTripper) (grant, vendStatus) {
 	raw, err := io.ReadAll(io.LimitReader(in, 8193))
 	if err != nil || len(raw) > 8192 {
-		return grant{}, false
+		return grant{}, noGrantFile
 	}
 	fields := map[string]string{"XIT_CONTROL_PLANE": "", "XIT_SLOT": "", "XIT_CACHE_TOKEN": ""}
 	for line := range strings.SplitSeq(strings.TrimSuffix(string(raw), "\n"), "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if old, known := fields[k]; !ok || !known || old != "" || v == "" {
-			return grant{}, false
+			return grant{}, noGrantFile
 		}
 		fields[k] = v
 	}
@@ -101,48 +111,55 @@ func vend(in io.Reader, transport http.RoundTripper) (grant, bool) {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") ||
 		token == "" || fields["XIT_SLOT"] == "" {
-		return grant{}, false
+		return grant{}, noGrantFile
+	}
+	run, attempt := os.Getenv("GITHUB_RUN_ID"), os.Getenv("GITHUB_RUN_ATTEMPT")
+	if !number.MatchString(run) || !number.MatchString(attempt) {
+		return grant{}, grantFailed
 	}
 	data, _ := json.Marshal(map[string]string{"slot_id": fields["XIT_SLOT"], "run_id": run, "run_attempt": attempt, "purpose": "buildkit"})
 	req, err := http.NewRequest("POST", u.JoinPath("runner/cache/v1/credentials").String(), bytes.NewReader(data))
 	if err != nil {
-		return grant{}, false
+		return grant{}, grantFailed
 	}
 	req.Header.Set("X-Xit-Cache-Token", token)
 	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return grant{}, false
+		return grant{}, grantFailed
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err = io.ReadAll(io.LimitReader(resp.Body, 32769))
+	if err != nil || len(raw) > 32768 {
+		return grant{}, grantFailed
+	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable {
 		// Older servers return an empty 403 for forks and disabled caches.
 		var denial struct {
 			Reason string `json:"read_only_reason"`
 		}
-		if err != nil || len(raw) > 32768 || json.Unmarshal(raw, &denial) != nil || denial.Reason == "" {
-			denial.Reason = "check_failed"
-			if resp.StatusCode == http.StatusForbidden {
-				denial.Reason = "denied"
-			}
+		if len(raw) == 0 && resp.StatusCode == http.StatusForbidden {
+			return grant{Reason: "denied"}, grantDenied
 		}
-		return grant{Reason: denial.Reason}, false
+		if json.Unmarshal(raw, &denial) != nil || denial.Reason == "" {
+			return grant{}, grantFailed
+		}
+		return grant{Reason: denial.Reason}, grantDenied
 	}
 	var g grant
-	if err != nil || resp.StatusCode != http.StatusOK || len(raw) > 32768 || json.Unmarshal(raw, &g) != nil ||
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &g) != nil ||
 		!bucketName.MatchString(g.Bucket) || reservedBucket.MatchString(g.Bucket) || !regionName.MatchString(g.Region) ||
 		!jobKey.MatchString(g.Job) ||
 		g.Access == "" || g.Secret == "" || g.Token == "" || g.Write == nil || len(g.Read) != 1 {
-		return grant{}, false
+		return grant{}, grantFailed
 	}
 	match := prefix.FindStringSubmatch(g.Read[0])
 	if match == nil || match[1] != os.Getenv("GITHUB_REPOSITORY_ID") ||
 		(*g.Write != "" && (*g.Write != g.Read[0] || g.Reason != "")) {
-		return grant{}, false
+		return grant{}, grantFailed
 	}
-	return g, true
+	return g, grantReady
 }
 
 var step = regexp.MustCompile(`^(#[0-9]+) (.*)$`)
@@ -254,9 +271,14 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 	var g grant
 	const minLifetime = 22 * time.Minute
 	plainArgs, plainEnv := args, env
-	if v, ok := vend(in, transport); !ok && v.Reason != "" {
+	const coldWarning = "::warning::XBuild couldn't get usable cache access. This build won't read or save Docker layers."
+	v, status := vend(in, transport)
+	switch {
+	case status == grantFailed || (status == grantReady && v.Expiry.Sub(now()) < minLifetime):
+		_, _ = fmt.Fprintln(stdout, coldWarning)
+	case status == grantDenied:
 		v.reportRefusal(stdout)
-	} else if ok && v.Expiry.Sub(now()) >= minLifetime {
+	case status == grantReady:
 		g = v
 		env = append(env, "AWS_EC2_METADATA_DISABLED=true", "AWS_MAX_ATTEMPTS=1", "AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null")
 		env = append(env, "AWS_ACCESS_KEY_ID="+g.Access, "AWS_SECRET_ACCESS_KEY="+g.Secret, "AWS_SESSION_TOKEN="+g.Token)
@@ -278,8 +300,7 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 		// Recheck immediately before launch in case the clock advanced.
 		if g.Expiry.Sub(now()) < minLifetime {
 			args, env, g = plainArgs, plainEnv, grant{}
-		} else if *g.Write == "" {
-			g.reportRefusal(stdout)
+			_, _ = fmt.Fprintln(stdout, coldWarning)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
@@ -297,10 +318,15 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 		return 0, "leak"
 	}
 	if err != nil && len(g.Read) != 0 {
+		_, _ = fmt.Fprintln(stdout, "\n::warning::The cached build failed. The retry won't read or save Docker layers.")
 		return 0, "cache_fallback"
 	}
 	if err != nil {
 		return 0, "solve"
+	}
+	if g.Write != nil && *g.Write == "" {
+		_, _ = fmt.Fprintln(stdout)
+		g.reportRefusal(stdout)
 	}
 	hits := regexp.MustCompile(`(?m)^#[0-9]+ CACHED$`).FindAllIndex(out, -1)
 	_, _ = fmt.Fprintf(stdout, "manifest_import_completed=%t cached_steps=%d solve_ms=", imported(out), len(hits))
