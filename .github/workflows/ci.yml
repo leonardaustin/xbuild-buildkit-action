@@ -44,5 +44,5 @@ jobs:
       - name: Check the cold Buildx solve and loaded image
         run: |
           if grep -Fq 'XBuild cache skipped' "$RUNNER_TEMP/build.log"; then exit 1; fi
-          grep -Eq 'imported=false cached_steps=[0-9]+ solve_ms=[0-9]+ manifest_import_completed=false' "$RUNNER_TEMP/build.log"
+          grep -Eq '^imported=false cached_steps=[0-9]+ solve_ms=[0-9]+$' "$RUNNER_TEMP/build.log"
           docker image inspect app:smoke

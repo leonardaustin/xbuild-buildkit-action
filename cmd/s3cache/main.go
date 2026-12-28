@@ -345,8 +345,7 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 		g.reportRefusal(stdout, false)
 	}
 	hits := regexp.MustCompile(`(?m)^#[0-9]+ CACHED$`).FindAllIndex(out, -1)
-	complete := imported(out)
-	if _, err := fmt.Fprintf(stdout, "imported=%t cached_steps=%d solve_ms=%d manifest_import_completed=%t\n", complete, len(hits), elapsed, complete); err != nil {
+	if _, err := fmt.Fprintf(stdout, "imported=%t cached_steps=%d solve_ms=%d\n", imported(out), len(hits), elapsed); err != nil {
 		return "write build summary"
 	}
 	return ""

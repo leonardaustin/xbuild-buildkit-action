@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -101,7 +102,7 @@ esac`
 	}
 	cmd := action()
 	out, err := cmd.CombinedOutput()
-	if _, stat := os.Stat(dir + "/removed"); err != nil || stat != nil || !strings.Contains(string(out), "imported=false cached_steps=0 solve_ms=") || !strings.Contains(string(out), " manifest_import_completed=false") {
+	if _, stat := os.Stat(dir + "/removed"); err != nil || stat != nil || !regexp.MustCompile(`(?m)^imported=false cached_steps=0 solve_ms=[0-9]+$`).Match(out) {
 		t.Fatalf("cold action or teardown failed: %v %v", err, stat)
 	}
 	if _, err := os.Stat(dir + "/go-called"); !os.IsNotExist(err) {
