@@ -59,7 +59,7 @@ func TestInvalidGrant(t *testing.T) {
 		bad = append(bad, "XIT_CONTROL_PLANE="+endpoint+"\n"+slot+token)
 	}
 	for i, input := range bad {
-		if _, ok := vend(strings.NewReader(input), noRequest{t}); ok {
+		if _, status := vend(strings.NewReader(input), noRequest{t}); status == grantReady {
 			t.Errorf("accepted invalid grant file %d", i)
 		}
 	}
@@ -80,8 +80,8 @@ func TestInvalidGrant(t *testing.T) {
 		}))
 		defer srv.Close()
 		input := "XIT_CONTROL_PLANE=" + srv.URL + "\nXIT_SLOT=slot\nXIT_CACHE_TOKEN=sentinel-vend\n"
-		_, ok := vend(strings.NewReader(input+extra), srv.Client().Transport)
-		return ok
+		_, status := vend(strings.NewReader(input+extra), srv.Client().Transport)
+		return status == grantReady
 	}
 	if !accepts("") {
 		t.Fatal("valid grant rejected")
@@ -167,6 +167,8 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 		{name: "quota"},
 		{name: "missing"},
 		{name: "denied"},
+		{name: "400"}, {name: "401"}, {name: "500"}, {name: "503"},
+		{name: "malformed"}, {name: "bad-denial"}, {name: "oversized"}, {name: "timeout"},
 		{name: "invalid"},
 		{name: "short"},
 		{name: "clock-step"},
@@ -264,6 +266,26 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
+				switch test {
+				case "400", "401", "500":
+					http.Error(w, "sentinel\r\n::error::injected", map[string]int{"400": 400, "401": 401, "500": 500}[test])
+					return
+				case "503":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				case "bad-denial":
+					http.Error(w, "sentinel\r\n::error::injected", http.StatusForbidden)
+					return
+				case "oversized":
+					_, _ = io.WriteString(w, strings.Repeat(" ", 32769))
+					return
+				case "malformed":
+					_, _ = io.WriteString(w, "sentinel\r\n::error::injected")
+					return
+				case "timeout":
+					<-r.Context().Done()
+					return
+				}
 				if err := json.NewEncoder(w).Encode(g); err != nil {
 					t.Error(err)
 				}
@@ -274,7 +296,21 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 				input = ""
 			}
 			var output bytes.Buffer
+			start := time.Now()
 			code := run(strings.NewReader(input), &output, &output, srv.Client().Transport, clock)
+			if test == "timeout" && time.Since(start) < 4500*time.Millisecond {
+				t.Error("client timed out too early")
+			}
+			switch test {
+			case "400", "401", "500", "503", "malformed", "bad-denial", "oversized", "timeout", "redirect", "invalid", "invalid-bucket", "invalid-region", "short", "clock-step":
+				if strings.Count(output.String(), "::") != 2 || !strings.Contains(output.String(), "::warning::") || !strings.Contains(output.String(), "read or save Docker layers") {
+					t.Error("expected one cold build warning")
+				}
+			case "missing":
+				if strings.Contains(output.String(), "::") {
+					t.Error("empty input should stay quiet")
+				}
+			}
 			if strings.Contains(output.String(), "example-layers") || strings.Contains(output.String(), "type=s3") || strings.Contains(output.String(), "sentinel") || !strings.Contains(output.String(), "#1 CACHED") || !strings.Contains(output.String(), "build diagnostic") {
 				t.Fatal("unsafe or missing build output")
 			}
@@ -383,11 +419,21 @@ func TestPullRequestReadsMainCache(t *testing.T) {
 func TestBuildFallback(t *testing.T) {
 	if os.Getenv("S3CACHE_TEST_BINARY") != "" {
 		p := "buildkit/org/17/3/"
+		write := p
+		if _, err := os.Stat(os.Getenv("HOME") + "/read-retry"); err == nil {
+			write = ""
+		}
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S+", "sentinel-T", []string{p}, &p, "", time.Now().Add(25 * time.Minute), 0, 0})
+			_ = json.NewEncoder(w).Encode(grant{bucket, region, strings.Repeat("a", 64), "sentinel-A", "sentinel-S+", "sentinel-T", []string{p}, &write, "", time.Now().Add(25 * time.Minute), 0, 0})
 		}))
-		in := io.MultiReader(strings.NewReader("XIT_CONTROL_PLANE="+srv.URL+"\n"), os.Stdin)
-		code := run(in, os.Stdout, os.Stderr, srv.Client().Transport, time.Now)
+		input, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(input) > 0 {
+			input = append([]byte("XIT_CONTROL_PLANE="+srv.URL+"\n"), input...)
+		}
+		code := run(bytes.NewReader(input), os.Stdout, os.Stderr, srv.Client().Transport, time.Now)
 		srv.Close()
 		os.Exit(code)
 	}
@@ -421,7 +467,7 @@ func TestBuildFallback(t *testing.T) {
   rm) rmdir "$HOME/$3";;
   *) exit 1;;
 esac`
-	for _, test := range []string{"retry", "both-fail", "retained", "history-error", "leak"} {
+	for _, test := range []string{"retry", "read-retry", "both-fail", "retained", "history-error", "leak"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			for name, script := range map[string]string{
@@ -465,6 +511,9 @@ esac`
 			if (err != nil) != (test == "both-fail") || bytes.Count(out, []byte("cache_fallback")) != 1 || bytes.Contains(out, []byte("sentinel")) ||
 				!bytes.Contains(out, []byte("cache diagnostic")) || !bytes.Contains(out, []byte("cold output")) {
 				t.Fatal("unexpected action result or diagnostics")
+			}
+			if bytes.Count(out, []byte("::")) != 2 || !bytes.Contains(out, []byte("::warning::")) || !bytes.Contains(out, []byte("retry")) {
+				t.Error("expected exactly one warning for both attempts")
 			}
 			raw, err := os.ReadFile(dir + "/solves")
 			if names := strings.Fields(string(raw)); err != nil || len(names) != 2 || names[0] == names[1] {
@@ -517,15 +566,19 @@ echo '#1 DONE 0.1s'
 		{200, "repo_limit", "warning", "repository"},
 		{200, "workspace_limit", "warning", "workspace"},
 		{200, "branch", "notice", "default branch"},
-		{200, "settings", "warning", "settings"},
-		{403, "settings", "warning", "settings"},
+		{200, "settings", "notice", "settings"},
+		{403, "settings", "notice", "settings"},
+		{200, "event", "notice", "event"},
+		{403, "installation", "notice", "installation"},
+		{200, "installation", "notice", "installation"},
 		{403, "fork", "notice", "fork"},
 		{503, "check_failed", "warning", "try again"},
 		{200, "check_failed", "warning", "try again"},
 		{200, "quota", "warning", "full"},
 		{200, "", "notice", "read-only"},
 		{403, "", "notice", "unavailable"},
-		{200, "sentinel%0A\r\n::error::injected", "warning", "try again"},
+		{200, "sentinel%0A\r\n::error::injected", "notice", "didn't save"},
+		{403, "sentinel%0A\r\n::error::injected", "notice", "didn't save"},
 		{200, "scan_config", "warning", "try again"},
 		{200, "scan_client", "warning", "try again"},
 		{200, "incomplete_page", "warning", "try again"},
@@ -551,7 +604,10 @@ echo '#1 DONE 0.1s'
 					fields["read_only_reason"] = tc.reason
 				}
 				if tc.reason == "repo_limit" || tc.reason == "workspace_limit" {
-					fields["used_bytes_at_least"], fields["limit_bytes"] = 51<<30, 50<<30
+					fields["used_bytes_at_least"], fields["limit_bytes"] = (51<<30)+(3<<27), 50<<30
+					if tc.reason == "repo_limit" {
+						fields["used_bytes_at_least"], fields["limit_bytes"] = 25<<30, 25<<30
+					}
 				}
 				_ = json.NewEncoder(w).Encode(fields)
 			}))
@@ -562,10 +618,14 @@ echo '#1 DONE 0.1s'
 				t.Fatal("build failed")
 			}
 			log := out.String()
-			if strings.Count(log, "::") != 2 || !strings.HasPrefix(log, "::"+tc.level+"::") || !strings.Contains(strings.ToLower(log), tc.want) || strings.Contains(log, "sentinel") {
+			if strings.Count(log, "::") != 2 || !strings.Contains(log, "::"+tc.level+"::") || !strings.Contains(strings.ToLower(log), tc.want) || strings.Contains(log, "sentinel") {
 				t.Errorf("expected a single safe %s about %s", tc.level, tc.want)
 			}
-			if (tc.reason == "workspace_limit" || tc.reason == "repo_limit") && (!strings.Contains(log, "at least 51 GiB") || !strings.Contains(log, "limit 50 GiB")) {
+			if strings.HasPrefix(tc.reason, "sentinel") && !strings.Contains(log, "::notice::XBuild didn't save this build's Docker layers.\n") {
+				t.Error("unexpected advice or server text in the notice")
+			}
+			if tc.reason == "workspace_limit" && !strings.Contains(log, "at least 51.3 GiB used, limit 50 GiB") ||
+				tc.reason == "repo_limit" && !strings.Contains(log, "at least 25.0 GiB used, limit 25 GiB") {
 				t.Error("missing minimum usage and limit")
 			}
 			if !strings.Contains(log, "manifest_import_completed=true cached_steps=0") || strings.Contains(log, "imported=true") {
