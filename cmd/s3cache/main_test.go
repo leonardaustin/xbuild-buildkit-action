@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -323,7 +324,7 @@ if test -e "$HOME/leak"; then printf %s "$AWS_SESSION_TOKEN" >&2; fi
 			if strings.HasPrefix(test, "write") && strings.Contains(output.String(), "::") {
 				t.Fatal("unexpected annotation on a writable grant")
 			}
-			if code != 0 || !strings.Contains(output.String(), "imported=false cached_steps=1 solve_ms=") || !strings.Contains(output.String(), " manifest_import_completed=false") {
+			if code != 0 || !regexp.MustCompile(`(?m)^imported=false cached_steps=1 solve_ms=[0-9]+\n$`).Match(output.Bytes()) {
 				t.Fatal("unexpected build status or telemetry")
 			}
 			args, err := os.ReadFile(home + "/args")
@@ -647,7 +648,7 @@ echo '#1 DONE 0.1s'
 			if tc.reason == "repo_limit" && !strings.Contains(log, "at least 25.3 GiB used, limit 25 GiB") {
 				t.Error("missing repository usage and limit")
 			}
-			if !strings.Contains(log, "imported=true cached_steps=0 solve_ms=") || !strings.Contains(log, " manifest_import_completed=true") {
+			if !regexp.MustCompile(`(?m)^imported=true cached_steps=0 solve_ms=[0-9]+\n$`).MatchString(log) {
 				t.Error("expected import completion and zero cached steps")
 			}
 		})
