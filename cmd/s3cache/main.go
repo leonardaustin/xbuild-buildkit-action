@@ -14,9 +14,12 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
+
+var helperArch = runtime.GOARCH
 
 var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 var reservedBucket = regexp.MustCompile(`^(xn--|sthree-|amzn-s3-demo-)|(-s3alias|--ol-s3|\.mrap|--x-s3|--table-s3)$|\.\.|^[0-9]+(\.[0-9]+){3}$`)
@@ -304,6 +307,9 @@ func execute(in io.Reader, stdout io.Writer, transport http.RoundTripper, now fu
 			image = image[:colon]
 		}
 		workflow := os.Getenv("GITHUB_WORKFLOW")
+		if platform == "" {
+			platform = "linux/" + helperArch
+		}
 		own := cacheName(workflow, os.Getenv("GITHUB_JOB"), image, platform)
 		// Other jobs read this one, so a pull request can reuse layers from a differently named job on main.
 		// The last trusted job to finish replaces it. Each job's own cache stays intact.
