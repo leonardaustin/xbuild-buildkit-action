@@ -365,6 +365,9 @@ func TestPullRequestReadsMainCache(t *testing.T) {
 			t.Fatal(err)
 		}
 		args := strings.Split(string(raw), "\n")
+		if platform == "" && slices.Contains(args, "--platform") {
+			t.Error("empty platform must leave Docker's default unchanged")
+		}
 		for i, arg := range args {
 			if arg != "--cache-from" && arg != "--cache-to" {
 				continue
@@ -385,6 +388,31 @@ func TestPullRequestReadsMainCache(t *testing.T) {
 		return reads, writes
 	}
 	_, main := build(t, "ci", "release-image", "api:main", "linux/amd64", p)
+	t.Run("native platform", func(t *testing.T) {
+		original := helperArch
+		defer func() { helperArch = original }()
+		native := func(arch string) []string {
+			helperArch = arch
+			reads, writes := build(t, "ci", "release-image", "api:main", "", p)
+			if len(writes) != 2 || !slices.Equal(reads, writes) {
+				t.Fatalf("%s: reads %v, writes %v", arch, reads, writes)
+			}
+			return writes
+		}
+		amd, arm := native("amd64"), native("arm64")
+		if slices.ContainsFunc(amd, func(name string) bool { return slices.Contains(arm, name) }) {
+			t.Errorf("amd64 %v and arm64 %v share a cache", amd, arm)
+		}
+		if !slices.Equal(amd, native("amd64")) || !slices.Equal(arm, native("arm64")) {
+			t.Error("native cache names changed between builds")
+		}
+		if !slices.Equal(amd, main) {
+			t.Errorf("native amd64 %v differs from explicit linux/amd64 %v", amd, main)
+		}
+		if !slices.Equal(main, []string{"layers-c6c2f3c37bc514be", "layers-fad152f140adee0c"}) {
+			t.Errorf("explicit linux/amd64 cache names changed: %v", main)
+		}
+	})
 	if len(main) == 0 {
 		t.Fatal("main must write its cache")
 	}

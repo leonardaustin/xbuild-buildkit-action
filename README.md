@@ -27,7 +27,7 @@ and keep the same commit SHA.
 | --- | --- | --- |
 | `context` | `.` | Directory relative to the workspace, or an absolute path |
 | `tag` | `app:ci` | Local image name and tag |
-| `platform` | Docker default | One target platform |
+| `platform` | Docker default | Optional target platform, such as `linux/amd64` |
 | `build-args` | Empty | One `KEY=VALUE` build argument per line |
 | `labels` | Empty | One `KEY=VALUE` image label per line |
 
@@ -39,6 +39,9 @@ repositories with caching disabled build cold. By default, saves pause at 25 GiB
 50 GiB per workspace. Cache objects expire after seven days without refresh. Saving resumes when usage
 falls below both limits. The job log warns when the cache is full, a check fails or a cached build
 needs a cold retry. Notices explain restrictions from settings, branches, forks and workflow events.
+
+x64 and arm64 builds use separate caches. If you omit `platform`, Docker uses its default and the cache names
+use the runner's platform (`linux/amd64` or `linux/arm64`).
 
 Each build uses two caches. One is named from the workflow, job, image name without tag or digest, and platform.
 The other leaves out the job, so a pull request can reuse layers that a differently named job wrote on the default branch.
