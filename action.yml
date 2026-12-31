@@ -1,5 +1,5 @@
-name: XBuild BuildKit
-description: Build and load a Docker image with the repository's XBuild S3 cache
+name: xBuild BuildKit
+description: Build and load a Docker image with the repository's xBuild S3 cache
 inputs:
   context:
     description: Docker build context

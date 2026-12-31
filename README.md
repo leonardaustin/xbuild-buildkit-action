@@ -1,7 +1,7 @@
-# XBuild BuildKit action
+# xBuild BuildKit action
 
 Build the Dockerfile in a local directory and load one tagged image into Docker. Push it in a separate step if needed.
-**Caching works only on XBuild-managed runners.** Elsewhere the action runs a plain Docker build without the XBuild cache.
+**Caching works only on xBuild-managed runners.** Elsewhere the action runs a plain Docker build without the xBuild cache.
 
 ```yaml
 steps:
