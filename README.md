@@ -31,6 +31,14 @@ and keep the same commit SHA.
 | `build-args` | Empty | One `KEY=VALUE` build argument per line |
 | `labels` | Empty | One `KEY=VALUE` image label per line |
 
+## Do I need `docker/setup-buildx-action`?
+
+No. xBuild runners already include Buildx 0.38.0, and this action starts its own BuildKit builder for each build.
+It never uses a builder made by `docker/setup-buildx-action`, so that builder's settings don't apply here.
+
+If another step needs `docker/setup-buildx-action`, leave out its `version` input or set it to `v0.38.0`.
+With any other Buildx version, this action runs a plain Docker build without the xBuild cache and says so in the job log.
+
 ## Cache behavior
 
 Trusted default-branch runs read and write layers. Same-repository branches and pull requests can read intermediate
