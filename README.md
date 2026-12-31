@@ -33,7 +33,7 @@ and keep the same commit SHA.
 
 ## Do I need `docker/setup-buildx-action`?
 
-No. xBuild runners already include Buildx 0.38.0, and this action starts its own BuildKit builder for each build.
+No. xBuild runners already include Buildx 0.38.0, and this action starts its own BuildKit builder for each cached build.
 It never uses a builder made by `docker/setup-buildx-action`, so that builder's settings don't apply here.
 
 If another step needs `docker/setup-buildx-action`, leave out its `version` input or set it to `v0.38.0`.
